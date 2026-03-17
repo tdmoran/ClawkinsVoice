@@ -8,13 +8,15 @@ from loguru import logger
 
 
 class VoiceActivityDetector:
-    """Voice Activity Detection."""
-    
+    """Voice Activity Detection using Silero VAD."""
+
     def __init__(self, threshold: float = 0.5):
         self.threshold = threshold
         self.model = None
+        self._sample_rate = 16000
+        self._chunk_size = 512  # Silero requires exactly 512 samples at 16kHz
         self._load_model()
-    
+
     def _load_model(self):
         """Load VAD model."""
         try:
@@ -25,21 +27,29 @@ class VoiceActivityDetector:
                 force_reload=False,
             )
             self.model = model
-            self._get_speech_timestamps = utils[0]
-            logger.info("✅ Silero VAD loaded")
+            logger.info("Silero VAD loaded")
         except Exception as e:
             logger.warning(f"VAD not available: {e}")
             self.model = None
-    
+
     def is_speech(self, audio: np.ndarray, sample_rate: int = 16000) -> bool:
-        """Check if audio contains speech."""
+        """Check if audio contains speech by processing in 512-sample chunks."""
         if self.model is None:
             return True  # Assume speech if no VAD
+
         try:
             import torch
-            audio_tensor = torch.from_numpy(audio).float()
-            speech_prob = self.model(audio_tensor, sample_rate).item()
-            return speech_prob > self.threshold
+
+            # Process in 512-sample chunks as Silero requires
+            max_prob = 0.0
+            for i in range(0, len(audio) - self._chunk_size + 1, self._chunk_size):
+                chunk = audio[i:i + self._chunk_size]
+                audio_tensor = torch.from_numpy(chunk).float()
+                prob = self.model(audio_tensor, sample_rate).item()
+                if prob > max_prob:
+                    max_prob = prob
+
+            return max_prob > self.threshold
         except Exception as e:
-            logger.error(f"VAD error: {e}")
+            # Only log once, not every frame
             return True

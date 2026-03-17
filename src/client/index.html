@@ -232,6 +232,42 @@
             color: #ff6b35;
         }
         
+        .text-input-row {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 20px;
+        }
+
+        .text-input-row input {
+            flex: 1;
+            padding: 12px 16px;
+            border: 1px solid #444;
+            background: rgba(255, 255, 255, 0.05);
+            color: #fff;
+            border-radius: 8px;
+            font-size: 1rem;
+            outline: none;
+        }
+
+        .text-input-row input:focus {
+            border-color: #ff6b35;
+        }
+
+        .text-input-row button {
+            padding: 12px 20px;
+            border: none;
+            background: linear-gradient(135deg, #ff6b35 0%, #e55a2b 100%);
+            color: white;
+            border-radius: 8px;
+            font-size: 1rem;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        .text-input-row button:hover {
+            opacity: 0.9;
+        }
+
         .error {
             color: #ff4444;
             margin-top: 20px;
@@ -279,6 +315,11 @@
             <div id="transcript"></div>
         </div>
         
+        <div class="text-input-row">
+            <input type="text" id="textInput" placeholder="Type a message..." autocomplete="off">
+            <button id="sendBtn">Send</button>
+        </div>
+
         <div class="controls">
             <button id="clearBtn">Clear History</button>
         </div>
@@ -288,7 +329,7 @@
         <div class="instructions">
             <p><strong>Push-to-talk:</strong> Hold the button and speak. Release to send.</p>
             <p style="margin-top: 10px;"><strong>Continuous mode:</strong> Toggle ON for hands-free. Tap to start, it auto-listens after each response. Perfect for driving! 🚗</p>
-            <p style="margin-top: 10px;">Keyboard: <code>Space</code> to toggle recording.</p>
+            <p style="margin-top: 10px;">Keyboard: Hold <code>Space</code> to talk, release to send.</p>
         </div>
         
         <footer style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #333; font-size: 0.8rem; color: #555;">
@@ -371,6 +412,19 @@
         let isPlayingQueue = false;
         let currentResponseElement = null;
         let streamingText = '';
+        let currentAudio = null; // Track currently playing audio for interrupts
+
+        // Single persistent AudioContext (avoids autoplay policy blocks)
+        let playbackCtx = null;
+        function getPlaybackCtx(sampleRate) {
+            if (!playbackCtx || playbackCtx.state === 'closed') {
+                playbackCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
+            }
+            if (playbackCtx.state === 'suspended') {
+                playbackCtx.resume();
+            }
+            return playbackCtx;
+        }
         
         function handleMessage(msg) {
             switch (msg.type) {
@@ -429,56 +483,110 @@
         }
         
         function queueAudioChunk(base64Data, sampleRate) {
+            console.log(`[audio] queued chunk: ${base64Data.length} chars, sr=${sampleRate}`);
             audioQueue.push({ data: base64Data, sampleRate });
             if (!isPlayingQueue) {
                 playNextInQueue();
             }
         }
-        
+
+        // Build a WAV file from raw Int16 PCM data
+        function pcmToWav(int16Array, sampleRate) {
+            const numChannels = 1;
+            const bitsPerSample = 16;
+            const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+            const blockAlign = numChannels * (bitsPerSample / 8);
+            const dataSize = int16Array.length * 2;
+            const headerSize = 44;
+            const buffer = new ArrayBuffer(headerSize + dataSize);
+            const view = new DataView(buffer);
+
+            // RIFF header
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + dataSize, true);
+            writeString(view, 8, 'WAVE');
+            // fmt chunk
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true); // PCM
+            view.setUint16(22, numChannels, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, byteRate, true);
+            view.setUint16(32, blockAlign, true);
+            view.setUint16(34, bitsPerSample, true);
+            // data chunk
+            writeString(view, 36, 'data');
+            view.setUint32(40, dataSize, true);
+            // Copy PCM samples
+            const output = new Int16Array(buffer, headerSize);
+            output.set(int16Array);
+            return buffer;
+        }
+
+        function writeString(view, offset, str) {
+            for (let i = 0; i < str.length; i++) {
+                view.setUint8(offset + i, str.charCodeAt(i));
+            }
+        }
+
         async function playNextInQueue() {
             if (audioQueue.length === 0) {
                 isPlayingQueue = false;
                 onAudioComplete();
                 return;
             }
-            
+
             isPlayingQueue = true;
             const { data, sampleRate } = audioQueue.shift();
-            
+
             try {
-                // Decode base64 to PCM
+                // Decode base64 to raw PCM bytes
                 const binaryString = atob(data);
                 const bytes = new Uint8Array(binaryString.length);
                 for (let i = 0; i < binaryString.length; i++) {
                     bytes[i] = binaryString.charCodeAt(i);
                 }
-                
-                // Convert to Int16 then Float32
                 const int16 = new Int16Array(bytes.buffer);
-                const float32 = new Float32Array(int16.length);
-                for (let i = 0; i < int16.length; i++) {
-                    float32[i] = int16[i] / 32768.0;
-                }
-                
-                // Create audio buffer and play
-                const audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate });
-                const buffer = audioCtx.createBuffer(1, float32.length, sampleRate);
-                buffer.copyToChannel(float32, 0);
-                
-                const source = audioCtx.createBufferSource();
-                source.buffer = buffer;
-                source.connect(audioCtx.destination);
-                source.onended = () => {
-                    audioCtx.close();
+
+                // Wrap in WAV and play via <audio> element (most reliable)
+                const wavBuffer = pcmToWav(int16, sampleRate);
+                const blob = new Blob([wavBuffer], { type: 'audio/wav' });
+                const url = URL.createObjectURL(blob);
+                const audio = new Audio(url);
+                currentAudio = audio;
+                audio.onended = () => {
+                    currentAudio = null;
+                    URL.revokeObjectURL(url);
                     playNextInQueue();
                 };
-                source.start(0);
+                audio.onerror = (e) => {
+                    console.error('Audio playback error:', e);
+                    currentAudio = null;
+                    URL.revokeObjectURL(url);
+                    playNextInQueue();
+                };
+                console.log(`[audio] playing WAV: ${int16.length} samples, ${sampleRate}Hz`);
+                audio.play().catch(e => {
+                    console.error('Audio play() rejected:', e);
+                    currentAudio = null;
+                    playNextInQueue();
+                });
             } catch (e) {
-                console.error('Audio playback error:', e);
+                console.error('Audio decode error:', e);
                 playNextInQueue();
             }
         }
         
+        function stopPlayback() {
+            audioQueue = [];
+            isPlayingQueue = false;
+            if (currentAudio) {
+                currentAudio.pause();
+                currentAudio.src = '';
+                currentAudio = null;
+            }
+        }
+
         function onAudioComplete() {
             if (continuousMode) {
                 setStatus('🎙️ Ready to listen...', true);
@@ -531,88 +639,110 @@
         }
         
         // Audio recording
+        let recordingStartTime = 0;
+        const MIN_RECORDING_MS = 500; // Minimum recording duration
+
         async function startRecording() {
             if (isRecording) return;
-            
+            stopPlayback(); // Interrupt any playing audio
+
             try {
-                // Reuse stream if available, otherwise get new one
+                // Always get a fresh stream to avoid stale mic state
                 if (!mediaStream) {
-                    mediaStream = await navigator.mediaDevices.getUserMedia({ 
+                    mediaStream = await navigator.mediaDevices.getUserMedia({
                         audio: {
-                            sampleRate: 16000,
                             channelCount: 1,
                             echoCancellation: true,
                             noiseSuppression: true,
+                            autoGainControl: true,
                         }
                     });
                 }
-                
-                audioContext = new AudioContext({ sampleRate: 16000 });
+
+                // Use native sample rate then resample — avoids browser resampling bugs
+                audioContext = new AudioContext();
                 audioSource = audioContext.createMediaStreamSource(mediaStream);
+
+                // Use 4096 buffer but that's fine — server handles chunking for VAD
                 audioProcessor = audioContext.createScriptProcessor(4096, 1, 1);
-                
+
                 let lastSoundTime = Date.now();
-                
+
                 audioProcessor.onaudioprocess = (e) => {
                     if (isRecording && ws && ws.readyState === WebSocket.OPEN) {
-                        const audioData = e.inputBuffer.getChannelData(0);
+                        const inputData = e.inputBuffer.getChannelData(0);
+                        // Resample to 16kHz if needed
+                        const targetRate = 16000;
+                        const ratio = audioContext.sampleRate / targetRate;
+                        let audioData;
+                        if (Math.abs(ratio - 1) < 0.01) {
+                            audioData = inputData;
+                        } else {
+                            const newLen = Math.round(inputData.length / ratio);
+                            audioData = new Float32Array(newLen);
+                            for (let i = 0; i < newLen; i++) {
+                                const srcIdx = i * ratio;
+                                const low = Math.floor(srcIdx);
+                                const high = Math.min(low + 1, inputData.length - 1);
+                                const frac = srcIdx - low;
+                                audioData[i] = inputData[low] * (1 - frac) + inputData[high] * frac;
+                            }
+                        }
+
                         const base64 = float32ToBase64(audioData);
                         ws.send(JSON.stringify({ type: 'audio', data: base64 }));
-                        
-                        // Simple VAD: check if audio has energy
+
+                        // Continuous mode: auto-stop on silence
                         if (continuousMode) {
                             const energy = audioData.reduce((sum, val) => sum + Math.abs(val), 0) / audioData.length;
-                            if (energy > 0.01) {
+                            if (energy > 0.005) {
                                 lastSoundTime = Date.now();
                             } else if (Date.now() - lastSoundTime > silenceThreshold) {
-                                // Silence detected - stop recording
                                 stopRecording();
                             }
                         }
                     }
                 };
-                
+
                 audioSource.connect(audioProcessor);
                 audioProcessor.connect(audioContext.destination);
-                
+
                 isRecording = true;
+                recordingStartTime = Date.now();
                 voiceBtn.classList.add('listening');
                 voiceBtn.textContent = continuousMode ? '🎙️ Listening...' : 'Listening...';
-                
+
                 ws.send(JSON.stringify({ type: 'start_listening' }));
-                
+
             } catch (err) {
                 errorEl.textContent = `Microphone error: ${err.message}`;
             }
         }
-        
+
         function stopRecording() {
             if (!isRecording) return;
-            
+
+            // Enforce minimum recording time so Whisper has enough audio
+            const elapsed = Date.now() - recordingStartTime;
+            if (elapsed < MIN_RECORDING_MS) {
+                setTimeout(stopRecording, MIN_RECORDING_MS - elapsed);
+                return;
+            }
+
             isRecording = false;
             voiceBtn.classList.remove('listening');
             voiceBtn.textContent = continuousMode ? 'Tap to Talk' : 'Hold to Talk';
-            
-            // Disconnect processor but keep stream for continuous mode
-            if (audioProcessor) {
-                audioProcessor.disconnect();
-                audioProcessor = null;
-            }
-            if (audioSource) {
-                audioSource.disconnect();
-                audioSource = null;
-            }
-            if (audioContext) {
-                audioContext.close();
-                audioContext = null;
-            }
-            
-            // Only release stream if not in continuous mode
+
+            if (audioProcessor) { audioProcessor.disconnect(); audioProcessor = null; }
+            if (audioSource) { audioSource.disconnect(); audioSource = null; }
+            if (audioContext) { audioContext.close(); audioContext = null; }
+
+            // Keep stream alive for faster re-start
             if (!continuousMode && mediaStream) {
                 mediaStream.getTracks().forEach(track => track.stop());
                 mediaStream = null;
             }
-            
+
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({ type: 'stop_listening' }));
             }
@@ -624,20 +754,24 @@
         }
         
         function playAudioWithCallback(base64Data, sampleRate, callback) {
-            const audioCtx = new AudioContext({ sampleRate: sampleRate });
-            const audioData = base64ToFloat32(base64Data);
-            const buffer = audioCtx.createBuffer(1, audioData.length, sampleRate);
-            buffer.getChannelData(0).set(audioData);
-            
-            const source = audioCtx.createBufferSource();
-            source.buffer = buffer;
-            source.connect(audioCtx.destination);
-            
-            if (callback) {
-                source.onended = callback;
+            try {
+                const binaryString = atob(base64Data);
+                const bytes = new Uint8Array(binaryString.length);
+                for (let i = 0; i < binaryString.length; i++) {
+                    bytes[i] = binaryString.charCodeAt(i);
+                }
+                const int16 = new Int16Array(bytes.buffer);
+                const wavBuffer = pcmToWav(int16, sampleRate);
+                const blob = new Blob([wavBuffer], { type: 'audio/wav' });
+                const url = URL.createObjectURL(blob);
+                const audio = new Audio(url);
+                audio.onended = () => { URL.revokeObjectURL(url); if (callback) callback(); };
+                audio.onerror = () => { URL.revokeObjectURL(url); if (callback) callback(); };
+                audio.play().catch(() => { if (callback) callback(); });
+            } catch (e) {
+                console.error('Playback error:', e);
+                if (callback) callback();
             }
-            
-            source.start();
         }
         
         // Utilities
@@ -661,6 +795,8 @@
         
         // Event listeners
         voiceBtn.addEventListener('mousedown', () => {
+            // Initialize playback context on user gesture (satisfies autoplay policy)
+            getPlaybackCtx(24000);
             if (!continuousMode) startRecording();
         });
         voiceBtn.addEventListener('mouseup', () => {
@@ -688,15 +824,42 @@
             }
         });
         
-        // Spacebar to toggle
+        // Text input
+        const textInput = document.getElementById('textInput');
+        const sendBtn = document.getElementById('sendBtn');
+
+        function sendTextMessage() {
+            const text = textInput.value.trim();
+            if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+            stopPlayback(); // Interrupt any playing audio
+            textInput.value = '';
+            addTranscript('You', text, 'user');
+            setStatus('Getting response...');
+            streamingText = '';
+            currentResponseElement = null;
+            audioQueue = [];
+            ws.send(JSON.stringify({ type: 'text_message', text }));
+        }
+
+        sendBtn.addEventListener('click', sendTextMessage);
+        textInput.addEventListener('keydown', (e) => {
+            if (e.code === 'Enter') { e.preventDefault(); sendTextMessage(); }
+        });
+
+        // Spacebar: hold to talk, release to send (only when not typing)
+        function isTyping() {
+            return document.activeElement === textInput;
+        }
         document.addEventListener('keydown', (e) => {
-            if (e.code === 'Space' && !e.repeat) {
+            if (e.code === 'Space' && !e.repeat && !isTyping()) {
                 e.preventDefault();
-                if (isRecording) {
-                    stopRecording();
-                } else {
-                    startRecording();
-                }
+                if (!isRecording) startRecording();
+            }
+        });
+        document.addEventListener('keyup', (e) => {
+            if (e.code === 'Space' && !isTyping()) {
+                e.preventDefault();
+                if (isRecording) stopRecording();
             }
         });
         

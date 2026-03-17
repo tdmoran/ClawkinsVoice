@@ -16,6 +16,9 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from dotenv import load_dotenv
+load_dotenv()  # Load all .env vars into os.environ before anything else
+
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
@@ -66,6 +69,27 @@ class Settings(BaseSettings):
     class Config:
         env_prefix = "OPENCLAW_"
         env_file = ".env"
+        extra = "ignore"
+
+
+def _load_persona() -> str:
+    """Load Clawkins persona from OpenClaw workspace .md files."""
+    workspace = Path.home() / ".openclaw" / "workspace"
+    persona_parts = [
+        "This conversation is via real-time voice chat. "
+        "Keep responses concise and conversational — a few sentences at most. "
+        "No markdown, bullet points, code blocks, or special formatting.\n\n"
+    ]
+    for filename in ["IDENTITY.md", "SOUL.md", "USER.md", "MEMORY.md"]:
+        filepath = workspace / filename
+        if filepath.exists():
+            try:
+                content = filepath.read_text().strip()
+                if content:
+                    persona_parts.append(f"--- {filename} ---\n{content}\n\n")
+            except Exception as e:
+                logger.warning(f"Could not read {filename}: {e}")
+    return "".join(persona_parts)
 
 
 settings = Settings()
@@ -113,17 +137,14 @@ async def startup():
     if gateway_url and gateway_token:
         # Use OpenClaw gateway (connects to Aria!)
         logger.info(f"🦞 Connecting to OpenClaw gateway: {gateway_url}")
+        # Load Clawkins persona from workspace .md files
+        voice_system_prompt = _load_persona()
         backend = AIBackend(
             backend_type="openai",  # Gateway speaks OpenAI API
             url=f"{gateway_url}/v1",
             model="openclaw:voice",  # Maps to 'voice' agent in config
             api_key=gateway_token,
-            system_prompt=(
-                "This conversation is happening via real-time voice chat. "
-                "Keep responses concise and conversational — a few sentences "
-                "at most unless the topic genuinely needs depth. "
-                "No markdown, bullet points, code blocks, or special formatting."
-            ),
+            system_prompt=voice_system_prompt,
         )
     else:
         # Fallback to direct OpenAI
@@ -315,8 +336,13 @@ async def websocket_endpoint(websocket: WebSocket):
                                         speech_text = clean_for_speech(sentence)
                                         if speech_text:
                                             logger.debug(f"Synthesizing: {speech_text[:50]}...")
+                                            # Accumulate all chunks into one buffer per sentence
+                                            sentence_audio = b""
                                             async for audio_chunk in tts.synthesize_stream(speech_text):
-                                                audio_b64 = base64.b64encode(audio_chunk).decode()
+                                                sentence_audio += audio_chunk
+                                            if sentence_audio:
+                                                logger.info(f"Sending {len(sentence_audio)} bytes for: {speech_text[:30]}...")
+                                                audio_b64 = base64.b64encode(sentence_audio).decode()
                                                 await websocket.send_json({
                                                     "type": "audio_chunk",
                                                     "data": audio_b64,
@@ -329,8 +355,12 @@ async def websocket_endpoint(websocket: WebSocket):
                         if sentence_buffer.strip():
                             speech_text = clean_for_speech(sentence_buffer.strip())
                             if speech_text:
+                                sentence_audio = b""
                                 async for audio_chunk in tts.synthesize_stream(speech_text):
-                                    audio_b64 = base64.b64encode(audio_chunk).decode()
+                                    sentence_audio += audio_chunk
+                                if sentence_audio:
+                                    logger.info(f"Sending {len(sentence_audio)} bytes for remainder: {speech_text[:30]}...")
+                                    audio_b64 = base64.b64encode(sentence_audio).decode()
                                     await websocket.send_json({
                                         "type": "audio_chunk",
                                         "data": audio_b64,
@@ -362,6 +392,76 @@ async def websocket_endpoint(websocket: WebSocket):
                         "speech_detected": has_speech,
                     })
                 
+            elif msg["type"] == "text_message":
+                # Text input — skip STT, go straight to AI + TTS
+                transcript = msg.get("text", "").strip()
+                if transcript:
+                    await websocket.send_json({
+                        "type": "transcript",
+                        "text": transcript,
+                        "final": True,
+                    })
+                    logger.info(f"Text input: {transcript}")
+
+                    full_response = ""
+                    sentence_buffer = ""
+
+                    async for chunk in backend.chat_stream(transcript):
+                        full_response += chunk
+                        sentence_buffer += chunk
+
+                        await websocket.send_json({
+                            "type": "response_chunk",
+                            "text": chunk,
+                        })
+
+                        while any(sep in sentence_buffer for sep in ['. ', '! ', '? ', '.\n', '!\n', '?\n']):
+                            earliest_idx = len(sentence_buffer)
+                            for sep in ['. ', '! ', '? ', '.\n', '!\n', '?\n']:
+                                idx = sentence_buffer.find(sep)
+                                if idx != -1 and idx < earliest_idx:
+                                    earliest_idx = idx + len(sep)
+
+                            if earliest_idx < len(sentence_buffer):
+                                sentence = sentence_buffer[:earliest_idx].strip()
+                                sentence_buffer = sentence_buffer[earliest_idx:]
+
+                                if sentence:
+                                    speech_text = clean_for_speech(sentence)
+                                    if speech_text:
+                                        sentence_audio = b""
+                                        async for audio_chunk in tts.synthesize_stream(speech_text):
+                                            sentence_audio += audio_chunk
+                                        if sentence_audio:
+                                            audio_b64 = base64.b64encode(sentence_audio).decode()
+                                            await websocket.send_json({
+                                                "type": "audio_chunk",
+                                                "data": audio_b64,
+                                                "sample_rate": 24000,
+                                            })
+                            else:
+                                break
+
+                    if sentence_buffer.strip():
+                        speech_text = clean_for_speech(sentence_buffer.strip())
+                        if speech_text:
+                            sentence_audio = b""
+                            async for audio_chunk in tts.synthesize_stream(speech_text):
+                                sentence_audio += audio_chunk
+                            if sentence_audio:
+                                audio_b64 = base64.b64encode(sentence_audio).decode()
+                                await websocket.send_json({
+                                    "type": "audio_chunk",
+                                    "data": audio_b64,
+                                    "sample_rate": 24000,
+                                })
+
+                    await websocket.send_json({
+                        "type": "response_complete",
+                        "text": full_response,
+                    })
+                    logger.info(f"Text response complete: {full_response[:100]}...")
+
             elif msg["type"] == "ping":
                 await websocket.send_json({"type": "pong"})
                 
